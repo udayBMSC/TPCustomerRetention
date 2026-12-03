@@ -191,7 +191,17 @@ For "the top spender per city" I would use **`RANK()` and keep `RANK() = 1`**. I
 
 ## Part B
 
-_To be completed._
+1. Frame the problem
+
+| question | answer |
+|---|---|
+| What decision does the prediction drive? | Whether to make a retention offer to a subscriber before the April 2026 cycle. |
+| Who acts, and what do they do differently? | The retention desk. It contacts flagged subscribers with the offer that the Retention Offers Policy allows, and leaves the others alone instead of discounting everyone. |
+| Exact target column | `churned` (1 = cancelled in April 2026, 0 = stayed). |
+| Number, category or absent? | A category: binary classification (0 / 1). |
+| What does a wrong prediction cost? | Missing a subscriber who then leaves (false negative) costs **INR 1,200** in lost revenue. Offering a retention deal to a subscriber who would have stayed (false positive) costs **INR 300**. A miss is 4 times as expensive, so the alert threshold should later be chosen by cost, not left at 0.5. |
+
+**Class balance:** 514 of 2,400 subscribers churned (**21.42%**); 1,886 stayed (78.58%). The classes are imbalanced, so accuracy alone is misleading: a model that always predicts "stays" is 78.6% accurate and catches no churners. Later tasks therefore report precision, recall, F1 and cost for the churn class.
 
 ## Part C
 

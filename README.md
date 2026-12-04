@@ -24,6 +24,7 @@ Run these from the repository root. On Windows, activate with `.venv\Scripts\act
 3. `pip install -r requirements.txt`
 4. `python generate_data.py`. The last line must be `generated: subscribers=2415 recharges_raw=13055 tickets=150 policy_files=5`.
 5. `python src/part_a_data_foundation.py`. This writes `data/clean/`, `data/tataplay.db` and `outputs/part_a_report.md`. It prints 40 reference checkpoints and exits with an error if any of them fails.
+6. `python src/part_b_churn.py`. This runs Part B tasks 1–7, writes `outputs/churn_model.joblib`, `outputs/churn_model_meta.json` and `outputs/test_scores.csv`, and prints a PASS/FAIL line for each of its 61 reference checkpoints (the grid searches take about a minute).
 
 ## Part A
 
@@ -191,7 +192,7 @@ For "the top spender per city" I would use **`RANK()` and keep `RANK() = 1`**. I
 
 ## Part B
 
-1. Frame the problem
+### B1. Frame the problem
 
 | question | answer |
 |---|---|
@@ -202,6 +203,150 @@ For "the top spender per city" I would use **`RANK()` and keep `RANK() = 1`**. I
 | What does a wrong prediction cost? | Missing a subscriber who then leaves (false negative) costs **INR 1,200** in lost revenue. Offering a retention deal to a subscriber who would have stayed (false positive) costs **INR 300**. A miss is 4 times as expensive, so the alert threshold should later be chosen by cost, not left at 0.5. |
 
 **Class balance:** 514 of 2,400 subscribers churned (**21.42%**); 1,886 stayed (78.58%). The classes are imbalanced, so accuracy alone is misleading: a model that always predicts "stays" is 78.6% accurate and catches no churners. Later tasks therefore report precision, recall, F1 and cost for the churn class.
+
+### B2. Modelling table, split and leakage
+
+**(a) Modelling table.** Three recharge features are computed from the clean recharges as of 2026-03-31 and joined to each subscriber in `src/features.py` (shared with `copilot.py`):
+
+- `n_success_6m`: the number of successful recharges.
+- `n_failed_6m`: the number of failed recharges.
+- `recency_days`: days from 2026-03-31 to the last successful recharge.
+
+Subscribers with no recharge rows get 0 for both counts. `recency_days` is left missing for the **76** subscribers with no successful recharge; it is imputed later, inside the pipeline. The features are 12 numeric (`tenure_months, age, add_on_count, monthly_recharge_inr, hours_watched_per_week, hd_hours_per_week, sports_hours_per_week, channels_watched, support_calls_90d, n_success_6m, n_failed_6m, recency_days`) and 4 categorical (`city, plan_id, payment_mode, auto_renew`).
+
+**(b) Split.** First 20% is held out as the test set (`test_size=0.2, stratify=y, random_state=42`). The rest is split into train and validation (`test_size=0.25, stratify=y_rest, random_state=42`).
+
+| set | rows | churners | purpose |
+|---|---|---|---|
+| train | 1,440 | 308 | Fit the preprocessing and every model, including the cross-validated grid searches. |
+| validation | 480 | 103 | Compare models, choose the alert threshold and pick the final model. |
+| test | 480 | 103 | Used once, at the very end, after every choice is fixed, to give an unbiased estimate of real performance. |
+
+**(c) Leakage.** The data dictionary's *Known when* column rules out two columns. `closure_request_logged` is recorded while the subscriber is leaving, in the label window. `next_cycle_recharge_inr` is known only after the next cycle completes, and it is blank exactly when the subscriber left. Neither exists on 31 March, so neither may be a feature.
+
+To prove the damage, `RandomForestClassifier(n_estimators=100, random_state=42)` was trained with and without the two columns. `closure_request_logged` was treated as categorical. `next_cycle_recharge_inr` was treated as numeric, with its blanks left missing for the pipeline's median imputer.
+
+| random forest | validation accuracy | validation churn F1 |
+|---|---|---|
+| with the two leakage columns | 0.983 | 0.961 |
+| without them (honest features) | 0.823 | 0.514 |
+
+The leaky score comes from columns that only exist because the subscriber already left: a closure request is logged for almost every leaver, and a blank next-cycle recharge means "left". At prediction time on 31 March neither column has a value, so the shipped model would lose its main signal, and its real performance would be unknown and far below 0.96.
+
+### B3. Preprocessing without leakage
+
+One `ColumnTransformer`, fitted on the 1,440 training rows only:
+
+- numeric columns (12): `SimpleImputer(strategy="median")` then `StandardScaler()`
+- categorical columns (4): `SimpleImputer(strategy="most_frequent")` then `OneHotEncoder(handle_unknown="ignore")`
+
+Every later model is a `Pipeline(prep → model)`, so the preprocessing is always refitted on the training rows and only applied to validation and test.
+
+| learned statistic | value |
+|---|---|
+| output columns | **31** (12 numeric + 7 city + 6 plan_id + 4 payment_mode + 2 auto_renew) |
+| median `age` learned by the imputer | **38.0** |
+| mean `tenure_months` learned by the scaler (training rows) | **22.65** |
+| mean `tenure_months` on the full data (2,400 rows) | 22.46 |
+
+The two means differ because the scaler saw only the training rows. That is intended: the validation and test rows had no influence on the statistics used to transform them. The code also asserts that no missing value remains after the transform on the training, validation and test sets (0 in each).
+
+### B4. Baseline, simple models and overfitting (validation set)
+
+| model | train accuracy | val accuracy | val precision | val recall | val churn F1 |
+|---|---|---|---|---|---|
+| majority class (always "stays") | 0.786 | **0.785** | 0.000 | 0.000 | **0.000** |
+| LogisticRegression(max_iter=1000) | 0.833 | **0.833** | **0.646** | **0.495** | **0.560** |
+| DecisionTreeClassifier (unrestricted) | **1.000** | 0.750 | 0.429 | 0.495 | **0.459** |
+| RandomForestClassifier(n_estimators=100) | **1.000** | 0.823 | 0.625 | 0.437 | **0.514** |
+
+The baseline is 78.5% accurate yet catches no churners, which is why accuracy alone is not the yardstick here. The unrestricted tree and forest both score 100% on the rows they were trained on but much lower on validation.
+
+**Decision-tree `max_depth` sweep**
+
+| max_depth | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| train accuracy | 0.815 | 0.832 | 0.839 | 0.844 | 0.863 | 0.883 | 0.908 | 0.924 | 0.944 | 0.957 |
+| val churn F1 | 0.434 | 0.413 | 0.408 | 0.422 | 0.529 | **0.545** | 0.488 | 0.489 | 0.468 | 0.440 |
+
+Validation F1 is best at depth 6. After that, training accuracy keeps rising while validation F1 falls, and the widening gap shows the extra depth is memorising the training rows instead of learning patterns that hold for new subscribers. A greedy tree overfits because at every node it takes whichever split best separates the training rows in front of it, never revisiting earlier splits. Left unrestricted, it keeps splitting until each leaf is pure, fitting noise and individual subscribers.
+
+
+### B5. Tuning with cross-validation
+
+`StratifiedKFold(n_splits=5, shuffle=True, random_state=42)` and `GridSearchCV(scoring="f1")`, run on the 1,440 training rows only:
+
+- logistic regression over C ∈ {0.01, 0.1, 1, 10, 100}: 5 combinations, 25 fits
+- random forest over n_estimators ∈ {50, 100, 150}, max_depth ∈ {3, 4, 5, 6, 8} and max_features ∈ {3, 4, 5}: **45 combinations × 5 folds = 225 model fits**, plus one refit of the best setting on all training rows
+
+| C | 0.01 | 0.1 | 1 | 10 | 100 |
+|---|---|---|---|---|---|
+| mean CV F1 | 0.415 | 0.500 | 0.503 | 0.505 | **0.507** |
+
+| model | best parameters | best mean CV F1 | std across folds |
+|---|---|---|---|
+| logistic regression | C = 100 | **0.507** | **0.035** |
+| random forest | max_depth = 8, max_features = 5, n_estimators = 100 | **0.439** | **0.061** |
+
+Logistic regression is the more consistent model. Its spread across folds is about half the forest's, and every C ≥ 0.1 lands within 0.01 of the best. This matters because a model whose score swings from fold to fold could look good or bad on a single validation split purely by chance, so a low spread makes its estimate more trustworthy before the threshold and model choice in the next task.
+
+### B6. Alert threshold by cost, then one evaluation on the test set
+
+For each tuned model, the churn probabilities on the **validation** set were tested at every threshold from 0.10 to 0.90 in steps of 0.05. The cost of a threshold is 1,200 × missed churners + 300 × needless offers.
+
+| threshold | 0.10 | 0.15 | 0.20 | 0.25 | **0.30** | 0.35 | 0.40 | 0.45 | 0.50 |
+|---|---|---|---|---|---|---|---|---|---|
+| random forest cost (INR) | 76,800 | 63,600 | 55,800 | 54,300 | **53,100** | 58,800 | 58,200 | 66,000 | 75,600 |
+| logistic regression cost (INR) | 65,400 | 61,200 | **56,400** | 60,600 | 61,500 | 62,400 | 63,900 | 66,600 | 72,300 |
+
+Above 0.50 the cost keeps rising for both models; the full curve up to 0.90 is printed by the script.
+
+On our own validation curve, the cheapest threshold is **0.30 for the random forest (INR 53,100)** and **0.20 for logistic regression (INR 56,400)**. These are within the brief's accepted ±0.10 and ±INR 5,000. The default 0.5 would cost 42% more for the forest and 28% more for logistic regression, because a missed churner costs four times a needless offer.
+
+Only after the thresholds and the model choice were fixed was the test set scored, once:
+
+| model (threshold) | TN | FP | FN | TP | precision | recall | F1 | cost (INR) |
+|---|---|---|---|---|---|---|---|---|
+| random forest (0.30) | 310 | 67 | 29 | 74 | 0.525 | 0.718 | 0.607 | **54,900** |
+| logistic regression (0.20) | 275 | 102 | 17 | 86 | 0.457 | 0.835 | 0.591 | 51,000 |
+| policy: no action | – | – | 103 | 0 | – | 0.000 | – | 123,600 |
+| policy: offer everybody | 0 | 377 | – | – | – | 1.000 | – | 113,100 |
+
+**Selected model: the random forest at threshold 0.30.** It has the lower validation cost (INR 53,100 against 56,400), and validation is where this choice must be made. Logistic regression happens to be cheaper on the test set, but switching because of that would turn the test set into a second validation set and leave no honest estimate. The forest is harder to explain than logistic regression's signed coefficients. Its feature importances (B7) still point to drivers the retention desk already understands: support calls, days since the last successful recharge, and tenure. If explainability became the deciding factor, logistic regression is a close, well-understood fallback, only INR 3,300 more expensive on validation and more stable across folds.
+
+On the test set the selected model clears all three bars. Its cost of INR 54,900 is **44.4%** of the no-action cost (bar: at most 60%, INR 74,160). Its recall is **0.718** (bar: at least 0.55) and its F1 is **0.607** (bar: at least 0.50).
+
+### B7. Explain, persist and score
+
+**(a) What drives churn.** Random forest, top five `feature_importances_`, with names from `get_feature_names_out()`:
+
+| feature | importance | business reading |
+|---|---|---|
+| num__support_calls_90d | **0.196** | Repeated calls to support are the strongest warning sign of an unhappy subscriber. |
+| num__recency_days | **0.091** | A long gap since the last successful recharge means the subscriber is already drifting away. |
+| num__tenure_months | **0.082** | New subscribers leave far more often than long-standing ones. |
+| num__n_success_6m | 0.079 | Fewer successful recharges in six months means a weaker payment habit. |
+| num__hd_hours_per_week | 0.067 | Heavy HD viewing means engagement, and engaged subscribers stay. |
+
+Logistic regression (C = 100), signed coefficients on standardised and one-hot features:
+
+| feature | coefficient | sign | business reading |
+|---|---|---|---|
+| support_calls_90d | +1.075 | + | Each extra support call raises the odds of leaving. |
+| tenure_months | −0.511 | − | Longer tenure lowers the risk: loyalty builds over time. |
+| n_failed_6m | +0.211 | + | Failed recharges push subscribers out, which is why the offers policy gives them an auto-renew setup call. |
+| recency_days | +0.273 | + | The longer since the last successful payment, the riskier the subscriber. |
+| auto_renew = Yes | −1.324 | − | Auto-renew is the strongest protective factor; switching subscribers to it is a cheap retention lever. |
+
+**(b) Persist.** The selected pipeline (preprocessing + random forest) is saved with `joblib.dump` to `outputs/churn_model.joblib`. Its threshold of 0.30 is stored next to it in `outputs/churn_model_meta.json`. After reloading with `joblib.load`, it reproduces all 480 test probabilities and predictions exactly, checked with `np.array_equal`.
+
+**(c) Score.** `outputs/test_scores.csv` has one row per test subscriber (480 rows) with the columns `subscriber_id, churn_probability, churned`.
+
+**(d) No test leakage.** No imputer, scaler, encoder or threshold search saw a test row. Every one was fitted inside the pipeline on the training rows, or chosen on the validation rows. The three sets were used in this order:
+
+1. **train** (1,440 rows): fit the preprocessing and every model, and run the 5-fold cross-validated grid searches (B3–B5).
+2. **validation** (480 rows): leakage experiment, model comparison, depth sweep, cost curve, threshold and model choice (B2, B4, B6).
+3. **test** (480 rows): scored once, with the two tuned models at their validation-chosen thresholds, after every choice was fixed. Then `test_scores.csv` was written (B6, B7).
 
 ## Part C
 

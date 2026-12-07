@@ -25,6 +25,7 @@ Run these from the repository root. On Windows, activate with `.venv\Scripts\act
 4. `python generate_data.py`. The last line must be `generated: subscribers=2415 recharges_raw=13055 tickets=150 policy_files=5`.
 5. `python src/part_a_data_foundation.py`. This writes `data/clean/`, `data/tataplay.db` and `outputs/part_a_report.md`. It prints 40 reference checkpoints and exits with an error if any of them fails.
 6. `python src/part_b_churn.py`. This runs Part B tasks 1–7, writes `outputs/churn_model.joblib`, `outputs/churn_model_meta.json` and `outputs/test_scores.csv`, and prints a PASS/FAIL line for each of its 61 reference checkpoints (the grid searches take about a minute).
+7. `python src/part_c_segments.py`. This runs Part C tasks 1–4, writes `outputs/segments.csv` and `outputs/retention_priority.csv`, and prints a PASS/FAIL line for each of its 51 reference checkpoints.
 
 ## Part A
 
@@ -350,7 +351,146 @@ Logistic regression (C = 100), signed coefficients on standardised and one-hot f
 
 ## Part C
 
-_To be completed._
+Script: [src/part_c_segments.py](src/part_c_segments.py).
+
+### C1. K-means
+
+The three columns `tenure_months`, `hours_watched_per_week` and `monthly_recharge_inr` of all 2,400 clean subscribers were standardised with `StandardScaler`. `KMeans(n_clusters=K, n_init=10, random_state=42)` was then fitted for every K from 2 to 8.
+
+| K | inertia | drop vs K−1 | silhouette |
+|---|---|---|---|
+| 2 | 3,728.2 | – | **0.420** |
+| 3 | 2,813.0 | 24.5% | 0.346 |
+| 4 | 2,193.9 | 22.0% | 0.340 |
+| 5 | 1,781.1 | 18.8% | 0.343 |
+| 6 | 1,502.5 | 15.6% | 0.344 |
+| 7 | 1,292.8 | 14.0% | 0.364 |
+| 8 | 1,191.4 | 7.8% | 0.336 |
+
+**Reading the elbow.** Each extra cluster buys a smaller drop in inertia. The drops shrink from 24.5% and 22.0% (K = 3, 4) to 18.8% and 15.6% (K = 5, 6), so the curve bends gently between K = 3 and K = 5 rather than at one sharp point. Silhouette is almost flat across K = 3–6 (0.340–0.346).
+
+**Chosen K = 4.** It sits inside the bend, gives up nothing in silhouette against K = 3 or K = 5, and produces four segments the retention desk can tell apart and act on differently: premium heavy viewers, loyal mainstream, budget light viewers, and new subscribers at risk. K = 3 merges the budget and mainstream subscribers, who need different actions. K = 5 splits the new subscribers into two groups that would get the same action.
+
+K = 8 always has lower inertia than K = 2 because adding centroids can only bring each point closer to its nearest centre, and inertia keeps falling until every point is its own cluster. K = 2 has the best silhouette here because the data has one very clear divide, short-tenure new subscribers against everyone else, so two large, well-separated groups score high. Neither fact alone picks K: inertia always rewards more clusters, while silhouette rewards coarse splits that are too blunt to drive different retention actions.
+
+### C2. Profile, name and assign (K = 4)
+
+| segment_id | name | size | mean tenure (months) | mean weekly hours | mean monthly recharge (INR) | churn rate | recommended action |
+|---|---|---|---|---|---|---|---|
+| 0 | Budget Light Viewers | 593 | 23.6 | 7.1 | 301 | 22.4% | Keep it cheap and simple: push auto-renew on UPI and offer a lower-priced pack instead of cancellation. |
+| 1 | Loyal Mainstream | 543 | 34.2 | 22.2 | 560 | 13.4% | Grow value: suggest an HD upgrade or one add-on pack that matches their viewing. |
+| 2 | **Premium** Bingers | 480 | 34.2 | 33.6 | **942** | 10.6% | Protect the relationship: priority technician slots and early access to new sports and HD content. |
+| 3 | **At-Risk** Newcomers | 784 | 6.3 | 14.9 | 514 | **32.8%** | Onboard actively: a welcome call in the first 3 months, auto-renew setup, and fast fixes for failed recharges. |
+
+- **Premium** is the segment with the highest mean monthly recharge (INR 942). **At-Risk** is the one with the highest churn rate (32.8%); it holds the newest subscribers, with a mean tenure of 6.3 months.
+- The `churned` label was used only to describe the segments after clustering, never to build them.
+- **Cluster numbers 0–3 are only labels with no order.** Segment 3 is not "more" than segment 0, and another run or library build may number the same groups differently. The names are assigned from each segment's profile, not from its number.
+
+**Assigning a new subscriber by hand** (tenure 4 months, 15 hours per week, monthly recharge INR 520):
+
+1. Scale with the fitted scaler, z = (x − mean) / scale. The means are 22.46, 18.36 and 557.30; the scales are 15.30, 10.41 and 261.05. This gives z = **[−1.206, −0.323, −0.143]**.
+2. Compute the Euclidean distance from z to every centroid:
+
+| segment | distance |
+|---|---|
+| 3 At-Risk Newcomers | **0.153** |
+| 0 Budget Light Viewers | 1.708 |
+| 1 Loyal Mainstream | 2.094 |
+| 2 Premium Bingers | 3.117 |
+
+3. The nearest centroid is **segment 3, At-Risk Newcomers**, at 0.153; the next nearest is 1.708. `kmeans.predict` also returns segment 3, so the hand computation **agrees** with scikit-learn. A new, mid-priced subscriber looks exactly like the group that churns most, so they should get the onboarding action.
+
+`outputs/segments.csv` holds `subscriber_id, segment_id, segment_name` for all 2,400 subscribers.
+
+### C3. Collinearity, and a spend model with Ridge and Lasso
+
+**(a) Collinearity.** Correlation matrix of the four viewing columns, over all 2,400 subscribers:
+
+| | hours_watched_per_week | hd_hours_per_week | sports_hours_per_week | channels_watched |
+|---|---|---|---|---|
+| hours_watched_per_week | 1.000 | 0.979 | 0.947 | 0.938 |
+| hd_hours_per_week | 0.979 | 1.000 | 0.927 | 0.921 |
+| sports_hours_per_week | 0.947 | 0.927 | 1.000 | 0.891 |
+| channels_watched | 0.938 | 0.921 | 0.891 | 1.000 |
+
+Five pairs have |r| > 0.9:
+
+- hours–HD **0.979**
+- hours–sports **0.947**
+- hours–channels **0.938**
+- HD–sports **0.927**
+- HD–channels **0.921**
+
+Sports–channels (0.891) falls just below the line. All four columns measure essentially the same thing: how much the subscriber watches.
+
+**(b) Spend model.** The model predicts `next_cycle_recharge_inr` for stayers only (`churned = 0`, 1,886 subscribers), using seven features: `monthly_recharge_inr, tenure_months, hours_watched_per_week, hd_hours_per_week, sports_hours_per_week, channels_watched, support_calls_90d`. The data was split with `train_test_split(test_size=0.2, random_state=42)` into **1,508 train / 378 test** rows. Each pipeline is `StandardScaler` followed by the model. Each regularised model's alpha was chosen with `GridSearchCV(cv=5, scoring="r2")` over {0.001, 0.01, 0.1, 0.5, 1, 2, 3, 10, 30, 100} on the training rows.
+
+| model | best alpha | CV R² | test R² | test MAE (INR) | test RMSE (INR) |
+|---|---|---|---|---|---|
+| LinearRegression | – | 0.9941 | **0.993** | 20.16 | 24.70 |
+| Ridge | **0.01** | 0.9941 | **0.993** | 20.16 | 24.70 |
+| Lasso(max_iter=10000) | **0.1** | 0.9941 | **0.993** | 20.11 | 24.65 |
+
+All three models explain 99.3% of the variance and miss by about INR 20 on average. Next month's spend is almost fully determined by the current plan price plus HD and sports viewing.
+
+**(c) Lasso removes features.** Coefficients on standardised features:
+
+| feature | LinearRegression | Ridge | Lasso |
+|---|---|---|---|
+| monthly_recharge_inr | 269.902 | 269.898 | 269.600 |
+| tenure_months | 0.008 | 0.008 | **0** |
+| hours_watched_per_week | −5.194 | −5.182 | **0** |
+| hd_hours_per_week | 33.833 | 33.826 | 30.980 |
+| sports_hours_per_week | 25.160 | 25.158 | 23.867 |
+| channels_watched | 0.981 | 0.981 | **0** |
+| support_calls_90d | −1.026 | −1.026 | −0.931 |
+
+Lasso sets three coefficients exactly to zero: `tenure_months`, `hours_watched_per_week` and `channels_watched`. Total hours and channels are 0.92–0.98 correlated with HD and sports hours, so once those two are in the model the redundant columns add almost no extra fit. The L1 penalty therefore drops them, because paying the penalty for two features that carry the same signal buys nothing in accuracy. Tenure is zeroed for a different reason: it simply has no effect on spend.
+
+**(d) Stability experiment.** Five random 80% subsamples of the training rows were drawn (`X_train.sample(frac=0.8, random_state=k)`, k = 0–4). On each, a `StandardScaler + LinearRegression` pipeline and a `StandardScaler + Ridge(alpha=30)` pipeline were refitted. The table shows the coefficient of `hours_watched_per_week` on standardised data:
+
+| k | 0 | 1 | 2 | 3 | 4 | population std (ddof=0) | sample std (ddof=1) |
+|---|---|---|---|---|---|---|---|
+| LinearRegression | −5.731 | −1.712 | −4.839 | −7.736 | −4.733 | **1.945** | 2.175 |
+| Ridge(alpha=30) | 13.260 | 15.554 | 13.581 | 13.024 | 13.786 | **0.896** | 1.001 |
+
+The main figure is the population standard deviation (`np.std`, ddof=0): **1.95 for linear regression against 0.90 for Ridge**, so Ridge's coefficient is clearly more stable. The two models even disagree on its sign.
+
+When features are strongly correlated, an individual coefficient cannot be trusted. The data cannot tell the correlated columns apart, so their weights trade off against each other from sample to sample while the predictions hardly change. Read such coefficients as a group, or use regularisation such as Ridge, before telling the business that "watching more hours lowers spend".
+
+### C4. Revenue at risk
+
+For the 480 test subscribers of Part B:
+
+**revenue_at_risk_inr = churn_probability × predicted_next_recharge_inr**
+
+- `churn_probability` comes from `outputs/test_scores.csv`, scored by the selected random forest.
+- `predicted_next_recharge_inr` comes from the best Ridge pipeline of C3 (alpha 0.01). It is predicted for every test subscriber, including those who left.
+
+The 15 subscribers with the highest revenue at risk are written to `outputs/retention_priority.csv`:
+
+| subscriber_id | churn probability | predicted next recharge (INR) | revenue at risk (INR) | segment | churned |
+|---|---|---|---|---|---|
+| TP00798 | 0.818 | 973.56 | 796.00 | Premium Bingers | 1 |
+| TP02346 | 0.727 | 1,012.07 | 735.80 | Premium Bingers | 1 |
+| TP02228 | 0.583 | 1,194.10 | 695.89 | Premium Bingers | 1 |
+| TP00923 | 0.532 | 1,298.76 | 690.81 | Premium Bingers | 1 |
+| TP00986 | 0.705 | 908.66 | 640.20 | At-Risk Newcomers | 1 |
+| TP00453 | 0.576 | 1,037.07 | 597.15 | At-Risk Newcomers | 1 |
+| TP00061 | 0.689 | 866.39 | 596.67 | At-Risk Newcomers | 1 |
+| TP01620 | 0.653 | 893.39 | 583.63 | At-Risk Newcomers | 1 |
+| TP00188 | 0.657 | 784.09 | 515.33 | Loyal Mainstream | 1 |
+| TP02317 | 0.443 | 1,116.05 | 494.27 | Premium Bingers | 1 |
+| TP01548 | 0.366 | 1,320.75 | 483.71 | Premium Bingers | 0 |
+| TP01015 | 0.402 | 1,195.13 | 480.60 | Premium Bingers | 0 |
+| TP00834 | 0.651 | 726.82 | 473.37 | At-Risk Newcomers | 1 |
+| TP00447 | 0.443 | 1,059.25 | 469.76 | At-Risk Newcomers | 0 |
+| TP02113 | 0.745 | 621.59 | 463.35 | Loyal Mainstream | 1 |
+
+- **Total revenue at risk of these 15: INR 8,716.53.** The figure for all 480 test subscribers is INR 63,005.13, so the top 3% hold 14% of it.
+- **12 of the 15 actually churned** (the bar is at least 9), against a base rate of about 21%.
+- Ranking by revenue at risk instead of probability alone moves high-value subscribers up. Seven of the 15 are Premium Bingers and six are At-Risk Newcomers. TP01548, for example, has a churn probability of only 0.37 but the highest predicted recharge (INR 1,321).
+- This list is built from test-set subscribers whose outcome is already known, so it illustrates the method; it is not a forward-looking evaluation of what the list would catch next month.
 
 ## Part D
 

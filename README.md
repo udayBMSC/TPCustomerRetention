@@ -26,6 +26,7 @@ Run these from the repository root. On Windows, activate with `.venv\Scripts\act
 5. `python src/part_a_data_foundation.py`. This writes `data/clean/`, `data/tataplay.db` and `outputs/part_a_report.md`. It prints 40 reference checkpoints and exits with an error if any of them fails.
 6. `python src/part_b_churn.py`. This runs Part B tasks 1–7, writes `outputs/churn_model.joblib`, `outputs/churn_model_meta.json` and `outputs/test_scores.csv`, and prints a PASS/FAIL line for each of its 61 reference checkpoints (the grid searches take about a minute).
 7. `python src/part_c_segments.py`. This runs Part C tasks 1–4, writes `outputs/segments.csv` and `outputs/retention_priority.csv`, and prints a PASS/FAIL line for each of its 51 reference checkpoints.
+8. `python src/part_d_llm.py`. This runs Part D tasks 1–4 against the offline mock and prints a PASS/FAIL line for every reference checkpoint.
 
 ## Part A
 
@@ -494,7 +495,72 @@ The 15 subscribers with the highest revenue at risk are written to `outputs/rete
 
 ## Part D
 
-_To be completed._
+Files: [llm_client.py](llm_client.py) (the only route to the chat API) and [src/part_d_llm.py](src/part_d_llm.py) (tasks 1–4).
+
+### D1. A reliable client for the chat API
+
+`call_llm(messages, temperature=0.0, max_tokens=300)` in `llm_client.py` handles every model call in the project:
+
+- **Request:** it builds the `Authorization: Bearer …` and `Content-Type: application/json` headers and the payload (`model "openai/gpt-4o-mini"`, `messages`, `temperature`, `max_tokens`), then calls `mock_llm.post(mock_llm.URL, headers=…, json=…)` by default.
+- **Success:** it returns the text only on status **200**.
+- **429 (rate limited):** it retries at most 3 times, waiting `BASE_DELAY × 2**n` seconds before retry n (n = 0, 1, 2; `BASE_DELAY = 0.05`, so 0.05 s, 0.10 s, 0.20 s). If the response is still 429 after the third retry, it raises an error.
+- **400, 401, 404 or any other status:** it raises `LLMError` immediately, with the status code and the server's message, and does not retry. Repeating a bad request, a missing key or a wrong URL cannot succeed.
+- **`finish_reason == "length"`:** the client issues a warning that the reply was cut off at `max_tokens` and counts it, so a truncated answer is never silently mistaken for a complete one.
+- Every function has a docstring. `STATS` counts the calls to `post`, rate-limited responses and recoveries for the current run.
+
+**Real endpoint by configuration only.** Set the environment variable `LLM_MODE=live` and `OPENROUTER_API_KEY=<your key>`. The same `call_llm` then sends the same payload with `requests.post` to `https://openrouter.ai/api/v1/chat/completions`. Keep the key in a `.env` file, which `.gitignore` excludes. The code never contains a key, and no script in this repository makes a live call; with `LLM_MODE` unset, everything runs offline against `mock_llm.py`.
+
+**Demonstrations** (`mock_llm.reset()` before each):
+
+| demonstration | result |
+|---|---|
+| (a) request with no Authorization header | **401** `Missing or invalid Authorization header`. One call to `post`, no retry. |
+| (a) request to a wrong URL | **404** `Not Found`. One call to `post`, no retry. |
+| (b) `max_tokens=3` | text `"I am"`, `finish_reason = "length"`, and the client warns that the reply was cut off |
+| (c) `"What is my name?"` on its own | `I do not know your name.` |
+| (c) `"My name is Asha."` + an assistant reply + `"What is my name?"` in one messages list | `Your name is Asha.` |
+| (d) 30 simple calls in a loop | **3** rate-limited responses (calls 9, 18 and 27), all 3 recovered by the retry, **33** calls to `post` in total |
+
+Demonstration (c) shows that the model has no memory between requests. It can "remember" a name only because the earlier turns were sent again inside the same `messages` list, so a chat application has to resend the conversation history with every call.
+
+### D2. Prompt design and few-shot classification
+
+The classifier is a LangChain chain:
+
+```python
+ChatPromptTemplate.from_messages([("system", <system prompt>), ("human", "{ticket}")]) | llm_runnable | StrOutputParser()
+```
+
+`llm_runnable` (in `llm_client.py`) is a plain Python function. It takes the prompt value, turns `.to_messages()` into API dictionaries (`.type` system / human / ai → role system / user / assistant), calls `call_llm` and returns the text. The chain runs on the **146 readable tickets** (the four `...` tickets are dropped), with `mock_llm.reset()` before each of the three runs.
+
+The three system prompts:
+
+- **weak:** `TICKET CLASSIFIER. Classify the ticket.`
+- **strong zero-shot:** the `TICKET CLASSIFIER` marker, a role ("support-desk assistant for a satellite TV and broadband provider"), the task (assign exactly one category), exactly the four allowed labels (`billing, signal, plan_change, cancellation`), the instruction to respond with **only the label** and nothing else, and the constraint *do not create new labels*.
+- **few-shot:** the strong prompt plus the 13 examples from `few_shot_examples.csv`, each written as a `Ticket: <text>` line followed by a `Label: <label>` line.
+
+| prompt | valid labels (of 146) | correct | accuracy | rate-limited calls recovered |
+|---|---|---|---|---|
+| weak | **0** | 0 | 0.00% | 18 |
+| strong zero-shot | **146** | **123** | **84.25%** | 18 |
+| few-shot | **146** | **142** | **97.26%** | 18 |
+
+The weak prompt never returns a bare label. It answers in a sentence, for example *"This looks like a cancellation ticket because the customer mentions cancel."*, which no program can use directly. Spelling out the allowed labels and asking for only the label makes every output valid. The examples then fix most of the remaining mistakes. `outputs/ticket_classification.csv` holds `ticket_id, true_category, zero_shot, few_shot` for the 146 tickets.
+
+**The four tickets few-shot still gets wrong:**
+
+| ticket | text | true | few-shot |
+|---|---|---|---|
+| T0041 | … My last recharge went through fine, now I want to move to the Premium plan. | plan_change | billing |
+| T0094 | I want to cancel my subscription because the picture keeps freezing. | cancellation | signal |
+| T0110 | … I do not want to cancel, but there is no signal since last night. | signal | cancellation |
+| T0136 | … I do not want to cancel, but there is no signal since last night. Please help. | signal | cancellation |
+
+**What they have in common:** each mentions two intents, the real request plus a second topic in passing. In T0041 it is a recharge, in T0094 a freezing picture, and in T0110 and T0136 the word *cancel* used in a negation. The classifier is pulled toward the side topic.
+
+**How to fix them:** add few-shot examples of exactly these mixed tickets, each labelled by the customer's main request, including one negated cancellation ("I do not want to cancel, but…" → signal). Then tell the prompt to label the action the customer asks for and to ignore topics that are only mentioned or negated. Tickets that still mention two intents could also be routed to a person.
+
+**When chain-of-thought is worth it:** asking the model to reason step by step pays for its extra tokens when the answer needs several steps. One example is applying the retention-offer rule to a subscriber's risk band, tenure and failed recharges. Another is untangling a long ticket with several requests. It is not needed here: each ticket is one short sentence with a single dominant intent, and good examples already reach 97% accuracy. Reasoning would multiply the output tokens per ticket, add cost and delay across thousands of tickets, and produce text that has to be stripped away before the label can be read.
 
 ## Limitations and Next Steps
 
